@@ -1,6 +1,8 @@
 ---
 name: kcps-config
 description: 为舰C的 KCPS（KanCollePlayerSimulatorKai）及 poi-plugin-kcps-terminal 生成、修复和检查 .conf.json 配置。用户要求出击、活动海域、演习、编成或远征配置，以及排查这些配置的编成配装、路线、总控与终止条件时使用。
+metadata:
+  version: "2026.12.20"
 ---
 
 # KCPS 配置

@@ -415,6 +415,70 @@ function Get-KcpsFleetFormationMode {
     return 'Single'
 }
 
+function Get-KcpsRouteNodeBattleKind {
+    param([hashtable]$Node)
+
+    if ($null -eq $Node) { return 'Unknown' }
+    $kind = [string]$Node['Kind']
+    $battleType = [string]$Node['BattleType']
+    $eventType = -1
+    $parsedEventType = 0
+    if (-not [string]::IsNullOrWhiteSpace([string]$Node['ApiEventType']) -and
+        [int]::TryParse([string]$Node['ApiEventType'], [ref]$parsedEventType)) {
+        $eventType = $parsedEventType
+    }
+    if ($eventType -in @(0, 2, 3, 10, 90, 91) -or
+        $kind -match '^(noncombat|resource|whirlpool|airraid|start|waypoint|waypoint-select)$' -or
+        $battleType -eq 'airraid') {
+        return 'NoBattle'
+    }
+    if ($eventType -eq 11 -or $kind -eq 'night' -or $battleType -eq 'night') { return 'OpeningNight' }
+    if ($eventType -eq 7 -or $kind -eq 'airbattle' -or $battleType -eq 'airbattle') { return 'AirBattle' }
+    if ($eventType -in @(4, 5) -or
+        $kind -in @('surface', 'boss', 'submarine', 'pt') -or
+        $battleType -in @('surface', 'submarine', 'pt')) {
+        return 'DayBattle'
+    }
+    return 'Unknown'
+}
+
+function Get-KcpsSpecialAttackPhaseState {
+    param(
+        [hashtable]$Node,
+        [hashtable]$Strategy,
+        [string]$ActivationPhase
+    )
+
+    $battleKind = Get-KcpsRouteNodeBattleKind -Node $Node
+    if ($battleKind -eq 'NoBattle') { return 'Unavailable' }
+    if ($battleKind -eq 'Unknown' -or $ActivationPhase -notin @('Day', 'Night')) { return 'Unknown' }
+    # 开幕夜战不经过“是否追击”选择；不能用 DefaultMidnight=1 将其视为白天撤退。
+    if ($battleKind -eq 'OpeningNight') { return 'Available' }
+    # Day 是原有规则的主要阶段标签，不是“仅昼战”：普通舰队的齐射也可能在夜战发动。
+    if ($ActivationPhase -eq 'Day' -and $battleKind -eq 'DayBattle') { return 'Available' }
+    # 航空战没有昼间炮击，但可转入夜战；夜间专属攻击在普通日战后同样依赖追击。
+    if (-not $Strategy.ContainsKey('DefaultMidnight')) { return 'Unknown' }
+    switch ([int]$Strategy['DefaultMidnight']) {
+        1 { return 'Unavailable' }
+        2 { return 'Available' }
+        default { return 'Unknown' }
+    }
+}
+
+function Get-KcpsSpecialAttackPhaseHint {
+    param(
+        [hashtable]$Node,
+        [hashtable]$Strategy
+    )
+
+    if ($null -eq $Node) { return ' No unique route node has this value.' }
+    if ((Get-KcpsRouteNodeBattleKind -Node $Node) -eq 'Unknown') {
+        return " Route node $($Node['Letter']) needs Kind: surface, boss, submarine, pt, night, airbattle, airraid, noncombat, resource, whirlpool, start, waypoint or waypoint-select."
+    }
+    if ([int]$Strategy['DefaultMidnight'] -notin @(1, 2)) { return ' Its strategy DefaultMidnight must be 1 or 2.' }
+    return ''
+}
+
 function Get-KcpsSpecialAttackPlanProblems {
     param(
         [hashtable]$Group,
@@ -463,12 +527,58 @@ function Get-KcpsSpecialAttackPlanProblems {
     }
     $activationFormations = @($rule['FormationEnums'][$declaredMode] | ForEach-Object { [int]$_ })
     $pointStrategies = @($Sortie['Strategies'] | Where-Object { [int]$_['Condition']['Type'] -eq 1 })
-    $activationValue = [int]$plan['ActivationNodeValue']
-    $activationNode = [string]$plan['ActivationNode']
-    $activationStrategies = @($pointStrategies | Where-Object { [int]$_['Condition']['Value'] -eq $activationValue })
-    if ($activationStrategies.Count -ne 1) {
-        $problems += "SpecialAttackPlan expects one activation strategy at $activationNode value $activationValue, but config has $($activationStrategies.Count)."
+    $routeNodes = @($Spec['Nodes']) + @($Spec['NoFormationNodes'] | Where-Object { $null -ne $_ })
+    $activationNodes = @()
+    if ($plan.ContainsKey('ActivationNodes')) {
+        if ($plan['ActivationNodes'] -isnot [System.Collections.IList] -or @($plan['ActivationNodes']).Count -eq 0) {
+            $problems += 'SpecialAttackPlan ActivationNodes must be a nonempty array of { Value, Letter } objects.'
+            return $problems
+        }
+        $activationNodes = @($plan['ActivationNodes'])
+        if ($plan.ContainsKey('ActivationNodeValue') -or $plan.ContainsKey('ActivationNode')) {
+            if ($activationNodes.Count -ne 1 -or $activationNodes[0] -isnot [System.Collections.IDictionary] -or
+                [string]$activationNodes[0]['Value'] -ne [string]$plan['ActivationNodeValue'] -or
+                [string]$activationNodes[0]['Letter'] -ne [string]$plan['ActivationNode']) {
+                $problems += 'SpecialAttackPlan ActivationNodes conflicts with the legacy ActivationNode/ActivationNodeValue fields.'
+            }
+        }
+    } elseif ($plan.ContainsKey('ActivationNodeValue') -and $plan.ContainsKey('ActivationNode')) {
+        $activationNodes = @(@{ Value = $plan['ActivationNodeValue']; Letter = $plan['ActivationNode'] })
     } else {
+        $problems += 'SpecialAttackPlan requires ActivationNodes or the legacy ActivationNode/ActivationNodeValue pair.'
+        return $problems
+    }
+    if ([string]$rule['ActivationPhase'] -notin @('Day', 'Night')) {
+        $problems += "Special-attack rule '$ruleId' has unsupported ActivationPhase '$($rule['ActivationPhase'])'."
+    }
+    if ([string]$rule['ActivationPhase'] -eq 'Day' -and $activationNodes.Count -ne 1) {
+        $problems += "Day special-attack plan '$ruleId' requires exactly one planned activation node."
+    }
+    $activationValues = @{}
+    foreach ($activation in $activationNodes) {
+        $activationValue = 0
+        if ($activation -isnot [System.Collections.IDictionary] -or
+            -not [int]::TryParse([string]$activation['Value'], [ref]$activationValue) -or
+            [string]::IsNullOrWhiteSpace([string]$activation['Letter'])) {
+            $problems += 'SpecialAttackPlan activation entries require an integer Value and a nonempty Letter.'
+            continue
+        }
+        $activationNode = [string]$activation['Letter']
+        if ($activationValues.ContainsKey([string]$activationValue)) {
+            $problems += "SpecialAttackPlan duplicates activation node value $activationValue."
+            continue
+        }
+        $activationValues[[string]$activationValue] = $true
+        $matchingNodes = @($routeNodes | Where-Object { [int]$_['Value'] -eq $activationValue })
+        if ($matchingNodes.Count -ne 1 -or [string]$matchingNodes[0]['Letter'] -ne $activationNode) {
+            $problems += "SpecialAttackPlan activation node $activationNode value $activationValue does not match exactly one route node."
+            continue
+        }
+        $activationStrategies = @($pointStrategies | Where-Object { [int]$_['Condition']['Value'] -eq $activationValue })
+        if ($activationStrategies.Count -ne 1) {
+            $problems += "SpecialAttackPlan expects one activation strategy at $activationNode value $activationValue, but config has $($activationStrategies.Count)."
+            continue
+        }
         $actualFormation = [int]$activationStrategies[0]['Strategy']['DefaultFormation']
         if ($activationFormations -notcontains $actualFormation) {
             $problems += "SpecialAttackPlan expects '$ruleId' to activate at $activationNode value $activationValue in $declaredMode mode, but formation $actualFormation is not one of [$($activationFormations -join ',')]."
@@ -499,8 +609,10 @@ function Get-KcpsSpecialAttackPlanProblems {
         if (-not [string]::IsNullOrWhiteSpace($formationLabel) -and $activationMemo -notmatch [regex]::Escape($formationLabel)) {
             $problems += "SpecialAttackPlan activation node $activationNode value $activationValue uses formation $actualFormation, but its strategy memo does not name $formationLabel."
         }
-        if ([string]$rule['ActivationPhase'] -eq 'Night' -and [int]$activationStrategies[0]['Strategy']['DefaultMidnight'] -eq 1) {
-            $problems += "SpecialAttackPlan '$ruleId' activates at night, but $activationNode value $activationValue is configured to skip night battle."
+        $phaseState = Get-KcpsSpecialAttackPhaseState -Node $matchingNodes[0] -Strategy $activationStrategies[0]['Strategy'] -ActivationPhase $rule['ActivationPhase']
+        if ($phaseState -ne 'Available') {
+            $hint = if ($phaseState -eq 'Unknown') { Get-KcpsSpecialAttackPhaseHint -Node $matchingNodes[0] -Strategy $activationStrategies[0]['Strategy'] } else { '' }
+            $problems += "SpecialAttackPlan '$ruleId' cannot activate at $activationNode value ${activationValue}: this node/strategy makes its activation phase $phaseState.$hint"
         }
     }
 
@@ -517,8 +629,12 @@ function Get-KcpsSpecialAttackPlanProblems {
             continue
         }
         $formation = [int]$strategies[0]['Strategy']['DefaultFormation']
-        if ($activationFormations -contains $formation) {
-            $problems += "SpecialAttackPlan suppression node value $value uses activation formation $formation; the special attack may be spent before $activationNode."
+        $matchingNodes = @($routeNodes | Where-Object { [int]$_['Value'] -eq $value })
+        $node = if ($matchingNodes.Count -eq 1) { $matchingNodes[0] } else { $null }
+        $phaseState = Get-KcpsSpecialAttackPhaseState -Node $node -Strategy $strategies[0]['Strategy'] -ActivationPhase $rule['ActivationPhase']
+        if ($activationFormations -contains $formation -and $phaseState -ne 'Unavailable') {
+            $hint = if ($phaseState -eq 'Unknown') { Get-KcpsSpecialAttackPhaseHint -Node $node -Strategy $strategies[0]['Strategy'] } else { '' }
+            $problems += "SpecialAttackPlan suppression node value $value uses activation formation $formation while '$ruleId' may activate outside its planned nodes.$hint"
         }
     }
 
@@ -541,12 +657,17 @@ function Get-KcpsSpecialAttackPlanProblems {
 
     foreach ($strategy in $pointStrategies) {
         $value = [int]$strategy['Condition']['Value']
-        if ($value -eq $activationValue) { continue }
+        if ($activationValues.ContainsKey([string]$value)) { continue }
         $formation = [int]$strategy['Strategy']['DefaultFormation']
+        $matchingNodes = @($routeNodes | Where-Object { [int]$_['Value'] -eq $value })
+        $node = if ($matchingNodes.Count -eq 1) { $matchingNodes[0] } else { $null }
+        $phaseState = Get-KcpsSpecialAttackPhaseState -Node $node -Strategy $strategy['Strategy'] -ActivationPhase $rule['ActivationPhase']
         if ($activationFormations -contains $formation -and
+            $phaseState -ne 'Unavailable' -and
             $suppressionValues -notcontains $value -and
             -not $inertByValue.ContainsKey([string]$value)) {
-            $problems += "Map-point strategy value $value uses special-attack activation formation $formation before/away from $activationNode without a verified inert exception."
+            $hint = if ($phaseState -eq 'Unknown') { Get-KcpsSpecialAttackPhaseHint -Node $node -Strategy $strategy['Strategy'] } else { '' }
+            $problems += "Map-point strategy value $value uses special-attack activation formation $formation while '$ruleId' may activate outside the declared activation nodes without a verified inert exception.$hint"
         }
     }
 

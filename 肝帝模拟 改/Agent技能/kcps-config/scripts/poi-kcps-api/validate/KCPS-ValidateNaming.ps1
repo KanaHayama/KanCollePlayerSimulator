@@ -121,7 +121,15 @@ foreach ($file in $files) {
             }
         }
     )
-    $frequencyEvidence = @($memos | Where-Object { $_ -match '【频次依据】' })
+    # 只检查频次章节，其他章节的路线或装备限制不代表任务频次不确定。
+    # 章节到下一个行首标题为止；正文中引用的【期間限定任務】等任务标题不是章节边界。
+    $frequencyEvidence = @(
+        foreach ($memo in $memos) {
+            foreach ($section in [regex]::Matches($memo, '(?ms)【频次依据】(?<Content>.*?)(?=^[ \t]*【[^】\r\n]+】|\z)')) {
+                $section.Groups['Content'].Value
+            }
+        }
+    )
     $needsFrequencyEvidence = $frequency -match '（不确定）$' -or $title -match '期間限定|限定任務'
     if ($needsFrequencyEvidence -and $frequencyEvidence.Count -eq 0) {
         $problems += '期间限定任务或频次含（不确定）时，说明执行单元必须记录【频次依据】、来源 URL、查证日期和不确定原因。'

@@ -43,9 +43,10 @@
     {
       "Id": "KongouNightAssault",
       "Source": "https://wikiwiki.jp/kancolle/金剛改二丙",
-      "LastVerifiedJst": "2026-07-26",
+      "LastVerifiedJst": "2026-12-13",
       "RefreshAfterDays": 30,
       "ActivationPhase": "Night",
+      "MaxActivationsPerSortie": 3,
       "FormationEnums": {
         "Single": [1, 4],
         "Striking": [1, 4],

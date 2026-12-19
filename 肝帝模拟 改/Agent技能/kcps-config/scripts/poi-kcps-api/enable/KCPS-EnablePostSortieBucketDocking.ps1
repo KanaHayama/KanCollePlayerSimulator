@@ -515,6 +515,13 @@ foreach ($file in $resolvedPaths) {
             }
         }
 
+        # 先确定最终顺序，再生成入渠关联，避免新增或重排支援单元后需要第二遍修正。
+        if (Set-KcpsSortieWorkflowOrder -Group $group) {
+            if ($action -eq 'Unchanged') { $action = 'Reordered' }
+            $fileChanged = $true
+            $list = @($group['List'])
+        }
+
         $allDocking = @($list | Where-Object { ($_ -is [System.Collections.IDictionary]) -and (Test-KcpsWorkflowType -Workflow $_ -TypeName 'BasicDockingWorkflow') })
         $preSortieDocking = @($allDocking | Where-Object { $_['Name'] -ne '扔桶' })
         $combinedFleet = @($list | Where-Object {
@@ -553,12 +560,6 @@ foreach ($file in $resolvedPaths) {
                 if ($action -eq 'Unchanged') { $action = 'AutoStopDisableLinked' }
                 $fileChanged = $true
             }
-        }
-
-        if (Set-KcpsSortieWorkflowOrder -Group $group) {
-            if ($action -eq 'Unchanged') { $action = 'Reordered' }
-            $fileChanged = $true
-            $list = @($group['List'])
         }
 
         $report += [pscustomobject]@{
